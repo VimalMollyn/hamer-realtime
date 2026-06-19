@@ -8,6 +8,33 @@ Code repository for the paper:
 
 ![teaser](assets/teaser.jpg)
 
+## ⚡ Realtime webcam demo (Apple Silicon / macOS)
+
+This fork adds `realtime_demo.py`, a realtime hand tracker that runs from your
+webcam on a MacBook (Apple Silicon, MPS). It replaces the heavy
+detectron2 + ViTPose detection stack with **MediaPipe HandLandmarker**, so the
+only large model that runs is HaMeR itself, in fp16 on the GPU (MPS).
+
+On an M4 MacBook Air it runs at roughly **7–8 FPS** per hand with the full 3D
+mesh overlay (the ViT-H backbone is the bottleneck, ~100 ms/forward).
+
+**Setup (uv):**
+```bash
+bash setup_mac_uv.sh          # creates a Python 3.10 venv and installs deps
+# then drop MANO_RIGHT.pkl into _DATA/data/mano/  (see step 4 of the script)
+```
+
+**Run:**
+```bash
+python realtime_demo.py                      # mesh overlay, mirrored view
+python realtime_demo.py --render keypoints    # fast 2D skeleton overlay
+python realtime_demo.py --render both --max-hands 1
+python realtime_demo.py --camera-id 0         # pick a different camera
+python realtime_demo.py --every-n 2           # smoother video (HaMeR every 2nd frame)
+```
+Press `q` or `ESC` to quit. If left/right hands look swapped, add `--swap-hands`.
+Grant your terminal camera access under *System Settings → Privacy & Security → Camera*.
+
 ## News
 
 - [2026/02] Check out our [new work](https://gkarv.github.io/hand-texture-module/) using learned texture priors to improve HaMeR.
