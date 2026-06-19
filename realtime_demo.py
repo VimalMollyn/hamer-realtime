@@ -19,6 +19,7 @@ import os
 import sys
 import time
 import argparse
+import threading
 import urllib.request
 
 # NOTE: do NOT set PYOPENGL_PLATFORM on macOS (no EGL); pyrender uses pyglet.
@@ -365,6 +366,11 @@ def project_points(points_3d, cam_t, focal_length, cx, cy):
     return np.stack([u, v], axis=1)
 
 
+def put_label(frame, text):
+    cv2.putText(frame, text, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(frame, text, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
+
+
 def draw_skeleton(frame_bgr, kp2d):
     for a, b in HAND_EDGES:
         col = FINGER_COLORS[(a - 1) // 4 + 1] if a > 0 else FINGER_COLORS[0]
@@ -506,6 +512,8 @@ def main():
     parser.add_argument("--swap-hands", action="store_true",
                         help="Swap left/right handedness (try if hands look wrong)")
     parser.add_argument("--every-n", type=int, default=1, help="Run HaMeR every N frames")
+    parser.add_argument("--no-pipeline", action="store_true",
+                        help="Disable the threaded inference pipeline (display + inference in lockstep)")
     parser.add_argument("--no-display", action="store_true",
                         help="Headless: do not open a window (for benchmarking)")
     parser.add_argument("--max-frames", type=int, default=0,
@@ -614,86 +622,132 @@ def main():
     if not args.no_display:
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
 
-    fps_ema = None
-    frame_idx = 0
-    last_out = None
     t_start = time.time()
     last_ts = -1
-    last_loop_t = None  # for honest, true-loop-period FPS
+    renderer_box = [renderer]  # mutable holder for lazy creation across helpers
 
-    print("[hamer-rt] running. Press 'q' or ESC to quit.")
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            print("[hamer-rt] failed to read frame")
-            break
-        if not args.no_flip:
-            frame = cv2.flip(frame, 1)
+    def detect_and_infer(frame):
+        nonlocal last_ts
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        ts = int((time.time() - t_start) * 1000)
+        ts = max(ts, last_ts + 1)  # strictly increasing for VIDEO mode
+        last_ts = ts
+        boxes, is_right = detector.detect(rgb, ts, swap_hands=args.swap_hands)
+        return infer(frame, boxes, is_right) if boxes else None
+
+    def overlay(frame, out):
+        nonlocal use_mesh, use_kp
+        if out is None:
+            return frame
         H, W = frame.shape[:2]
-        t0 = time.time()
+        focal = out["focal"]; cx, cy = W / 2.0, H / 2.0
+        if use_mesh:
+            if renderer_box[0] is None:
+                if args.renderer == "c":
+                    from fast_render import FastRenderer
+                    renderer_box[0] = FastRenderer(faces, focal, W, H)
+                    print("[hamer-rt] renderer: custom C rasterizer")
+                else:
+                    renderer_box[0] = MeshOverlayRenderer(faces, focal, W, H)
+                    print("[hamer-rt] renderer: pyrender (OpenGL)")
+            try:
+                frgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                rendered = renderer_box[0].render(frgb, out["verts"], out["cam_t"], out["right"])
+                frame = cv2.cvtColor((rendered * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+            except Exception as e:
+                print(f"[hamer-rt] mesh render failed ({e}); falling back to keypoints")
+                use_mesh, use_kp = False, True
+        if use_kp:
+            for k3d, ct in zip(out["kp3d"], out["cam_t"]):
+                draw_skeleton(frame, project_points(k3d, ct, focal, cx, cy))
+        return frame
 
-        if frame_idx % args.every_n == 0:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            ts = int((time.time() - t_start) * 1000)
-            ts = max(ts, last_ts + 1)  # strictly increasing for VIDEO mode
-            last_ts = ts
-            boxes, is_right = detector.detect(rgb, ts, swap_hands=args.swap_hands)
-            last_out = infer(frame, boxes, is_right) if boxes else None
+    pipelined = (not args.no_display) and (not args.no_pipeline)
+    print(f"[hamer-rt] running ({'pipelined' if pipelined else 'sync'}). Press 'q' or ESC to quit.")
+    last_frame = None
 
-        if last_out is not None:
-            focal = last_out["focal"]
-            cx, cy = W / 2.0, H / 2.0
-            if use_mesh:
-                if renderer is None:
-                    if args.renderer == "c":
-                        from fast_render import FastRenderer
-                        renderer = FastRenderer(faces, focal, W, H)
-                        print("[hamer-rt] renderer: custom C rasterizer")
-                    else:
-                        renderer = MeshOverlayRenderer(faces, focal, W, H)
-                        print("[hamer-rt] renderer: pyrender (OpenGL)")
-                try:
-                    frgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-                    rendered = renderer.render(frgb, last_out["verts"],
-                                               last_out["cam_t"], last_out["right"])
-                    frame = cv2.cvtColor((rendered * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-                except Exception as e:
-                    print(f"[hamer-rt] mesh render failed ({e}); falling back to keypoints")
-                    use_mesh, use_kp = False, True
-            if use_kp:
-                for k3d, ct in zip(last_out["kp3d"], last_out["cam_t"]):
-                    draw_skeleton(frame, project_points(k3d, ct, focal, cx, cy))
+    if pipelined:
+        # Worker thread runs detect+inference on the freshest frame; main thread
+        # renders the latest result on the latest frame and displays. predict()
+        # releases the GIL, so inference overlaps the render/display/camera, and
+        # the video stays smooth even if inference is slower.
+        state = {"out": None, "stop": False, "ifps": 0.0}
+        lock = threading.Lock()
 
-        # True loop period (incl. capture + display), so the meter reflects what
-        # you actually see; faster EMA so it tracks reality when a hand appears.
-        now = time.time()
-        period = (now - last_loop_t) if last_loop_t is not None else (now - t0)
-        last_loop_t = now
-        inst_fps = 1.0 / max(period, 1e-6)
-        fps_ema = inst_fps if fps_ema is None else 0.4 * inst_fps + 0.6 * fps_ema
-        n_hands = len(last_out["verts"]) if last_out else 0
-        label = f"{fps_ema:4.1f} FPS | hands: {n_hands} | {backend_str}"
-        cv2.putText(frame, label, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
-        cv2.putText(frame, label, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
+        def worker():
+            ema = None
+            while not state["stop"]:
+                ok, frame = cap.read()
+                if not ok:
+                    continue
+                if not args.no_flip:
+                    frame = cv2.flip(frame, 1)
+                t = time.time()
+                out = detect_and_infer(frame)
+                dt = time.time() - t
+                inst = 1.0 / max(dt, 1e-6)
+                ema = inst if ema is None else 0.4 * inst + 0.6 * ema
+                with lock:
+                    state["out"] = out
+                    state["ifps"] = ema
 
-        if not args.no_display:
+        wt = threading.Thread(target=worker, daemon=True)
+        wt.start()
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if not args.no_flip:
+                frame = cv2.flip(frame, 1)
+            with lock:
+                out = state["out"]; ifps = state["ifps"]
+            frame = overlay(frame, out)
+            n_hands = len(out["verts"]) if out else 0
+            put_label(frame, f"{ifps:4.1f} infer-FPS | hands: {n_hands} | {backend_str}")
             cv2.imshow(win, frame)
             if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                 break
-        else:
-            if frame_idx % 10 == 0:
+        state["stop"] = True
+        wt.join(timeout=1.0)
+    else:
+        fps_ema = None; frame_idx = 0; last_out = None; last_loop_t = None
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                print("[hamer-rt] failed to read frame")
+                break
+            if not args.no_flip:
+                frame = cv2.flip(frame, 1)
+            t0 = time.time()
+            if frame_idx % args.every_n == 0:
+                last_out = detect_and_infer(frame)
+            frame = overlay(frame, last_out)
+            now = time.time()
+            period = (now - last_loop_t) if last_loop_t is not None else (now - t0)
+            last_loop_t = now
+            inst_fps = 1.0 / max(period, 1e-6)
+            fps_ema = inst_fps if fps_ema is None else 0.4 * inst_fps + 0.6 * fps_ema
+            n_hands = len(last_out["verts"]) if last_out else 0
+            label = f"{fps_ema:4.1f} FPS | hands: {n_hands} | {backend_str}"
+            put_label(frame, label)
+            last_frame = frame
+            if not args.no_display:
+                cv2.imshow(win, frame)
+                if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                    break
+            elif frame_idx % 10 == 0:
                 print(f"[hamer-rt] frame {frame_idx}: {label}")
-        frame_idx += 1
-        if args.max_frames and frame_idx >= args.max_frames:
-            break
+            frame_idx += 1
+            if args.max_frames and frame_idx >= args.max_frames:
+                break
+        if args.save_frame is not None and last_frame is not None:
+            cv2.imwrite(args.save_frame, last_frame)
+            print(f"[hamer-rt] saved last frame -> {args.save_frame}")
 
-    if args.save_frame is not None:
-        cv2.imwrite(args.save_frame, frame)
-        print(f"[hamer-rt] saved last frame -> {args.save_frame}")
     cap.release()
     cv2.destroyAllWindows()
-    if renderer is not None:
-        renderer.delete()
+    if renderer_box[0] is not None:
+        renderer_box[0].delete()
 
 
 if __name__ == "__main__":
