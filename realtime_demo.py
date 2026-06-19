@@ -527,11 +527,14 @@ def main():
 
     backbone_kind = args.backbone
     if backbone_kind == "auto":
-        _candidates = [FULL_LOWRES_P6_PATH, FULL_LOWRES_PATH, args.full_model]
+        # Prefer palettized low-res > fp16 low-res > full. The palettized model
+        # uses a weight_threshold so only the big ViT backbone weights are
+        # 6-bit; the MANO mesh buffers stay fp16 (full vertex precision).
+        _candidates = [FULL_LOWRES_P6_PATH, FULL_LOWRES_PATH, FULL_COREML_PATH, args.full_model]
         _best = next((p for p in _candidates if os.path.exists(p)), None)
         if os.path.exists(FACES_PATH) and _best is not None:
             backbone_kind = "coreml-full"
-            args.full_model = _best  # prefer palettized low-res > low-res > full
+            args.full_model = _best
         elif os.path.exists(args.coreml_model):
             backbone_kind = "coreml"
         else:

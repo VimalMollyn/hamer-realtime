@@ -97,7 +97,10 @@ def main():
     ap.add_argument("--res", default="192x144", help="low-res backbone input HxW")
     ap.add_argument("--quantize", action="store_true", help="int8 weight quantization (half size)")
     ap.add_argument("--palettize", type=int, default=0,
-                    help="N-bit weight palettization (e.g. 6 -> ~1.6x faster, cosine ~0.9996; 0=off)")
+                    help="N-bit weight palettization (e.g. 6 -> ~1.6x faster; 0=off)")
+    ap.add_argument("--palettize-threshold", type=int, default=500000,
+                    help="only palettize weights with > this many elements; keeps the small MANO "
+                         "mesh buffers (v_template/shapedirs/posedirs) at fp16 so vertices stay smooth")
     args = ap.parse_args()
 
     defaults = {"backbone": "_DATA/coreml/vit_h_hamer.mlpackage",
@@ -168,9 +171,12 @@ def main():
         mlmodel = cto.linear_quantize_weights(mlmodel, config=cfg)
     if args.palettize:
         import coremltools.optimize.coreml as cto
-        print(f"[convert] {args.palettize}-bit weight palettization...")
+        print(f"[convert] {args.palettize}-bit palettization (weight_threshold="
+              f"{args.palettize_threshold}; MANO buffers stay fp16)...")
         cfg = cto.OptimizationConfig(
-            global_config=cto.OpPalettizerConfig(mode="kmeans", nbits=args.palettize))
+            global_config=cto.OpPalettizerConfig(
+                mode="kmeans", nbits=args.palettize,
+                weight_threshold=args.palettize_threshold))
         mlmodel = cto.palettize_weights(mlmodel, config=cfg)
 
     mlmodel.save(args.out)
