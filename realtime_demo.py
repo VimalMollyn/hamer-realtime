@@ -512,8 +512,9 @@ def main():
     parser.add_argument("--swap-hands", action="store_true",
                         help="Swap left/right handedness (try if hands look wrong)")
     parser.add_argument("--every-n", type=int, default=1, help="Run HaMeR every N frames")
-    parser.add_argument("--no-pipeline", action="store_true",
-                        help="Disable the threaded inference pipeline (display + inference in lockstep)")
+    parser.add_argument("--pipeline", action="store_true",
+                        help="Threaded inference pipeline (smoother display refresh; the mesh is "
+                             "still drawn on the exact frame it was computed for, so it stays aligned)")
     parser.add_argument("--no-display", action="store_true",
                         help="Headless: do not open a window (for benchmarking)")
     parser.add_argument("--max-frames", type=int, default=0,
@@ -662,16 +663,17 @@ def main():
                 draw_skeleton(frame, project_points(k3d, ct, focal, cx, cy))
         return frame
 
-    pipelined = (not args.no_display) and (not args.no_pipeline)
+    pipelined = (not args.no_display) and args.pipeline
     print(f"[hamer-rt] running ({'pipelined' if pipelined else 'sync'}). Press 'q' or ESC to quit.")
     last_frame = None
 
     if pipelined:
-        # Worker thread runs detect+inference on the freshest frame; main thread
-        # renders the latest result on the latest frame and displays. predict()
-        # releases the GIL, so inference overlaps the render/display/camera, and
-        # the video stays smooth even if inference is slower.
-        state = {"out": None, "stop": False, "ifps": 0.0}
+        # Worker thread does detect + inference + overlay on its OWN frame, then
+        # publishes the finished annotated frame. The main thread just displays
+        # the latest finished frame. This keeps the mesh perfectly aligned with
+        # the frame it was computed on (no lag mismatch) while the display thread
+        # stays responsive; predict() releases the GIL so the two overlap.
+        state = {"frame": None, "stop": False}
         lock = threading.Lock()
 
         def worker():
@@ -684,27 +686,22 @@ def main():
                     frame = cv2.flip(frame, 1)
                 t = time.time()
                 out = detect_and_infer(frame)
+                frame = overlay(frame, out)            # render on its OWN frame
                 dt = time.time() - t
                 inst = 1.0 / max(dt, 1e-6)
                 ema = inst if ema is None else 0.4 * inst + 0.6 * ema
+                n_hands = len(out["verts"]) if out else 0
+                put_label(frame, f"{ema:4.1f} infer-FPS | hands: {n_hands} | {backend_str}")
                 with lock:
-                    state["out"] = out
-                    state["ifps"] = ema
+                    state["frame"] = frame
 
         wt = threading.Thread(target=worker, daemon=True)
         wt.start()
         while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if not args.no_flip:
-                frame = cv2.flip(frame, 1)
             with lock:
-                out = state["out"]; ifps = state["ifps"]
-            frame = overlay(frame, out)
-            n_hands = len(out["verts"]) if out else 0
-            put_label(frame, f"{ifps:4.1f} infer-FPS | hands: {n_hands} | {backend_str}")
-            cv2.imshow(win, frame)
+                shown = state["frame"]
+            if shown is not None:
+                cv2.imshow(win, shown)
             if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                 break
         state["stop"] = True
