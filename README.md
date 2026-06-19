@@ -11,29 +11,64 @@ Code repository for the paper:
 ## ⚡ Realtime webcam demo (Apple Silicon / macOS)
 
 This fork adds `realtime_demo.py`, a realtime hand tracker that runs from your
-webcam on a MacBook (Apple Silicon, MPS). It replaces the heavy
-detectron2 + ViTPose detection stack with **MediaPipe HandLandmarker**, so the
-only large model that runs is HaMeR itself, in fp16 on the GPU (MPS).
+webcam on a MacBook (Apple Silicon). It reaches **~34 FPS for one hand / ~18 FPS
+for two** with the full 3D mesh overlay on an M4 MacBook Air — about **5× faster
+than the naive port** — by getting everything off the (fanless, throttling) GPU:
 
-On an M4 MacBook Air it runs at roughly **7–8 FPS** per hand with the full 3D
-mesh overlay (the ViT-H backbone is the bottleneck, ~100 ms/forward).
+- **Hand detection** → [`fasthands`](https://pypi.org/project/fasthands/), a CoreML/ANE
+  port of MediaPipe Hands (~1 ms/frame), instead of detectron2 + ViTPose.
+- **HaMeR (ViT-H + MANO head + MANO mesh)** → one CoreML model on the **Apple
+  Neural Engine**, run at a lower input resolution (192×144), pure numpy I/O, no
+  torch at inference. ~22 ms/hand.
+- **Rendering** → a custom **C rasterizer** (`fast_render.c`, ~2 ms) instead of
+  pyrender/OpenGL (~30–90 ms), so the GPU stays idle and cool.
 
 **Setup (uv):**
 ```bash
 bash setup_mac_uv.sh          # creates a Python 3.10 venv and installs deps
 # then drop MANO_RIGHT.pkl into _DATA/data/mano/  (see step 4 of the script)
+pip install fasthands         # CoreML/ANE hand detector (or: uv pip install fasthands)
+python convert_to_coreml.py --arch full-lowres   # build the ANE HaMeR model
 ```
 
 **Run:**
 ```bash
-python realtime_demo.py                      # mesh overlay, mirrored view
-python realtime_demo.py --render keypoints    # fast 2D skeleton overlay
-python realtime_demo.py --render both --max-hands 1
-python realtime_demo.py --camera-id 0         # pick a different camera
-python realtime_demo.py --every-n 2           # smoother video (HaMeR every 2nd frame)
+python realtime_demo.py                       # auto: ANE model + C renderer, ~34 FPS
+python realtime_demo.py --render keypoints     # 2D skeleton overlay
+python realtime_demo.py --camera-id 0          # pick a different camera
+python realtime_demo.py --every-n 2            # update pose every 2nd frame
 ```
 Press `q` or `ESC` to quit. If left/right hands look swapped, add `--swap-hands`.
 Grant your terminal camera access under *System Settings → Privacy & Security → Camera*.
+
+### How fast, and why (M4 MacBook Air, one hand, mesh overlay)
+
+| Pipeline | FPS |
+|---|---|
+| Naive (MediaPipe Tasks + ViT-H on MPS + pyrender) | ~6 |
+| + ViT-H on the ANE (CoreML) | ~11 |
+| + low-res ANE model + fasthands + C renderer | **~34** |
+
+The **fanless** Air is the key constraint: the GPU throttles ~8× under sustained
+load (ViT-H backbone 92 ms cold → 780 ms hot on MPS), while the ANE barely moves.
+So the strategy is *put everything on the ANE or the CPU and leave the GPU idle*.
+
+Per-stage cost: fasthands detect ~1 ms · ANE HaMeR ~22 ms · C render ~2 ms.
+
+### CoreML conversion details
+
+`convert_to_coreml.py` converts HaMeR to CoreML (`--arch`):
+`full-lowres` (default, whole model at 192×144), `full` (whole model at 256),
+`backbone` (just ViT-H), `ane` (Apple's ANE-transformer layout). The compute
+plan confirms ~94–100% of ops on the `MLNeuralEngineComputeDevice`, and outputs
+match PyTorch to cosine ≥0.999 (low-res 192×144 vs full-res: cosine 0.9993, max
+vertex deviation ~3 mm). `benchmark_coreml.py` reports latency + per-op device.
+
+Things tried that *didn't* help here: Apple's manual ANE-transformer layout
+(`ane_vit.py`) — coremltools 9 already maps the stock transformer fully onto the
+ANE; int8 weight quantization — only ~15% faster (ViT-H is fp16-native/compute
+bound on the ANE); and Apple's `coreai-torch` (`convert_coreai_torch.py`) —
+converts with cosine 1.0 but its beta runtime is ~300× slower than coremltools.
 
 ## News
 

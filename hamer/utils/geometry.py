@@ -58,7 +58,13 @@ def rot6d_to_rotmat(x: torch.Tensor) -> torch.Tensor:
     a2 = x[:, :, 1]
     b1 = F.normalize(a1)
     b2 = F.normalize(a2 - torch.einsum('bi,bi->b', b1, a2).unsqueeze(-1) * b1)
-    b3 = torch.cross(b1, b2)
+    # Explicit cross product (b1 x b2). coremltools mis-converts torch.cross on
+    # dim=1; this is numerically identical and CoreML/ANE-convertible.
+    b3 = torch.stack((
+        b1[:, 1] * b2[:, 2] - b1[:, 2] * b2[:, 1],
+        b1[:, 2] * b2[:, 0] - b1[:, 0] * b2[:, 2],
+        b1[:, 0] * b2[:, 1] - b1[:, 1] * b2[:, 0],
+    ), dim=-1)
     return torch.stack((b1, b2, b3), dim=-1)
 
 def perspective_projection(points: torch.Tensor,

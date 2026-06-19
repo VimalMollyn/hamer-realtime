@@ -37,6 +37,9 @@ import mediapipe as mp
 
 LIGHT_BLUE = (0.65098039, 0.74117647, 0.85882353)
 
+FULL_COREML_PATH = os.path.join(CACHE_DIR_HAMER, "coreml", "hamer_full.mlpackage")
+FULL_LOWRES_PATH = os.path.join(CACHE_DIR_HAMER, "coreml", "hamer_full_lowres.mlpackage")
+FACES_PATH = os.path.join(CACHE_DIR_HAMER, "coreml", "mano_faces.npy")
 HAND_TASK_PATH = os.path.join(CACHE_DIR_HAMER, "hand_landmarker.task")
 HAND_TASK_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
                  "hand_landmarker/float16/1/hand_landmarker.task")
@@ -116,6 +119,19 @@ def get_device(requested: str) -> torch.device:
 # ---------------------------------------------------------------------------
 # Model loading
 # ---------------------------------------------------------------------------
+def load_cfg(checkpoint_path: str):
+    """Load just the HaMeR model config (no 2.5GB checkpoint). Enough to drive the
+    crop preprocessing for the full-CoreML numpy pipeline."""
+    from pathlib import Path
+    model_cfg_path = str(Path(checkpoint_path).parent.parent / "model_config.yaml")
+    model_cfg = get_config(model_cfg_path, update_cachedir=True)
+    if (model_cfg.MODEL.BACKBONE.TYPE == "vit") and ("BBOX_SHAPE" not in model_cfg.MODEL):
+        model_cfg.defrost()
+        model_cfg.MODEL.BBOX_SHAPE = [192, 256]
+        model_cfg.freeze()
+    return model_cfg
+
+
 def load_model(checkpoint_path: str):
     """Load HaMeR without instantiating the (pyrender) visualization renderers."""
     from pathlib import Path
@@ -138,6 +154,28 @@ def load_model(checkpoint_path: str):
         checkpoint_path, strict=False, cfg=model_cfg, init_renderer=False
     )
     return model, model_cfg
+
+
+class CoreMLBackbone(torch.nn.Module):
+    """Drop-in replacement for HaMeR's ViT-H backbone that runs the forward pass
+    on the Apple Neural Engine via CoreML. Input/output match the torch backbone
+    ((B,3,256,192) -> (B,1280,16,12)); the rest of HaMeR stays on torch/MPS."""
+
+    def __init__(self, mlpackage_path, device):
+        super().__init__()
+        import coremltools as ct
+        self.mlmodel = ct.models.MLModel(mlpackage_path,
+                                         compute_units=ct.ComputeUnit.CPU_AND_NE)
+        self.device = device
+
+    def forward(self, x):
+        xnp = x.detach().cpu().float().numpy()
+        outs = []
+        for i in range(xnp.shape[0]):  # CoreML model is batch-1; loop hands
+            o = self.mlmodel.predict({"image": xnp[i:i + 1]})["features"]
+            outs.append(o)
+        out = np.concatenate(outs, axis=0)
+        return torch.from_numpy(out).to(self.device)
 
 
 def halfify_backbone(model):
@@ -194,6 +232,31 @@ class HandDetector:
             ys = np.array([lm.y for lm in lms]) * H
             boxes.append(np.array([xs.min(), ys.min(), xs.max(), ys.max()], np.float32))
             right = (hd[0].category_name == "Right")
+            if swap_hands:
+                right = not right
+            is_right.append(1 if right else 0)
+        return boxes, is_right
+
+
+class FastHandsDetector:
+    """Hand detector backed by `fasthands` — MediaPipe Hands ported to CoreML and
+    run on the Neural Engine (~1-2 ms/frame, numpy I/O, no torch). Returns the
+    same (boxes, is_right) as HandDetector."""
+
+    def __init__(self, num_hands, video=True):
+        import fasthands
+        self.tracker = fasthands.load(num_hands=num_hands, compute_units="CPU_AND_NE")
+        self.video = video
+
+    def detect(self, rgb, timestamp_ms=0, swap_hands=False):
+        hands = self.tracker.detect_video(rgb) if self.video else self.tracker(rgb)
+        H, W = rgb.shape[:2]
+        boxes, is_right = [], []
+        for h in hands:
+            lm = h["landmarks"]               # (21,3), x/y normalized to [0,1]
+            xs, ys = lm[:, 0] * W, lm[:, 1] * H
+            boxes.append(np.array([xs.min(), ys.min(), xs.max(), ys.max()], np.float32))
+            right = (h["handedness"] == "Right")
             if swap_hands:
                 right = not right
             is_right.append(1 if right else 0)
@@ -344,6 +407,72 @@ def run_hamer(model, model_cfg, frame_bgr, boxes, is_right, device, rescale_fact
                 kp3d=all_kp3d, focal=float(scaled_focal))
 
 
+def cam_crop_to_full_np(cam_bbox, box_center, box_size, img_size, focal):
+    """Numpy version of hamer.utils.renderer.cam_crop_to_full (single hand)."""
+    img_w, img_h = float(img_size[0]), float(img_size[1])
+    cx, cy = float(box_center[0]), float(box_center[1])
+    b = float(box_size)
+    bs = b * cam_bbox[0] + 1e-9
+    tz = 2.0 * focal / bs
+    tx = (2.0 * (cx - img_w / 2.0) / bs) + cam_bbox[1]
+    ty = (2.0 * (cy - img_h / 2.0) / bs) + cam_bbox[2]
+    return np.array([tx, ty, tz], dtype=np.float64)
+
+
+class FullHamerCoreML:
+    """Whole-model HaMeR on the Neural Engine. Pure numpy/CoreML inference — no
+    torch model is loaded. Returns the same dict as run_hamer()."""
+
+    def __init__(self, mlpackage_path, faces_path, model_cfg):
+        import coremltools as ct
+        self.model = ct.models.MLModel(mlpackage_path,
+                                       compute_units=ct.ComputeUnit.CPU_AND_NE)
+        self.faces = np.load(faces_path)
+        self.cfg = model_cfg
+        self.focal_const = model_cfg.EXTRA.FOCAL_LENGTH / model_cfg.MODEL.IMAGE_SIZE
+        # Detect expected input H,W. The full model takes 256x256 (it slices
+        # internally); the low-res model takes a pre-sliced+resized HxW.
+        shape = self.model.get_spec().description.input[0].type.multiArrayType.shape
+        self.in_h, self.in_w = int(shape[-2]), int(shape[-1])
+        self.full_input = (self.in_h == 256 and self.in_w == 256)
+
+    def _prep(self, img):
+        """img: (3,256,256) numpy crop -> model input (1,3,in_h,in_w)."""
+        if self.full_input:
+            return img[None].astype(np.float32)
+        sl = img[:, :, 32:-32]                       # (3,256,192)
+        hwc = np.transpose(sl, (1, 2, 0))
+        res = cv2.resize(hwc, (self.in_w, self.in_h), interpolation=cv2.INTER_LINEAR)
+        return np.transpose(res, (2, 0, 1))[None].astype(np.float32)
+
+    def run(self, frame_bgr, boxes, is_right, rescale_factor):
+        boxes = np.stack(boxes)
+        right = np.array(is_right, dtype=np.float32)
+        ds = ViTDetDataset(self.cfg, frame_bgr, boxes, right, rescale_factor=rescale_factor)
+        all_verts, all_cam_t, all_right, all_kp3d = [], [], [], []
+        focal = None
+        for i in range(len(ds)):
+            item = ds[i]
+            img = item["img"]
+            img = img.numpy() if hasattr(img, "numpy") else np.asarray(img)
+            out = self.model.predict({"image": self._prep(img)})
+            v = np.asarray(out["vertices"][0], dtype=np.float64)
+            k = np.asarray(out["keypoints3d"][0], dtype=np.float64)
+            cam = np.asarray(out["cam"][0], dtype=np.float64)
+            s = float(item["right"])
+            img_size = np.asarray(item["img_size"], dtype=np.float64)
+            focal = self.focal_const * float(img_size.max())
+            cam[1] = (2 * s - 1) * cam[1]
+            ct_full = cam_crop_to_full_np(cam, item["box_center"], float(item["box_size"]),
+                                          img_size, focal)
+            v[:, 0] = (2 * s - 1) * v[:, 0]
+            k[:, 0] = (2 * s - 1) * k[:, 0]
+            all_verts.append(v); all_kp3d.append(k)
+            all_cam_t.append(ct_full); all_right.append(int(s))
+        return dict(verts=all_verts, cam_t=all_cam_t, right=all_right,
+                    kp3d=all_kp3d, focal=float(focal))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Realtime HaMeR webcam demo (MPS)")
     parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
@@ -353,11 +482,24 @@ def main():
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--max-hands", type=int, default=2)
     parser.add_argument("--render", default="mesh", choices=["mesh", "keypoints", "both", "none"])
+    parser.add_argument("--renderer", default="c", choices=["c", "pyrender"],
+                        help="c = custom C rasterizer (~2ms, CPU); pyrender = OpenGL (GPU)")
     parser.add_argument("--rescale-factor", type=float, default=2.0)
     parser.add_argument("--det-conf", type=float, default=0.5)
     parser.add_argument("--track-conf", type=float, default=0.5)
+    parser.add_argument("--detector", default="fasthands", choices=["fasthands", "mediapipe"],
+                        help="fasthands = CoreML/ANE hand tracker (~1ms); mediapipe = Tasks API")
     parser.add_argument("--precision", default="fp16", choices=["fp16", "fp32"],
                         help="Backbone precision (fp16 is fastest on Apple MPS)")
+    parser.add_argument("--backbone", default="auto",
+                        choices=["auto", "torch", "coreml", "coreml-full"],
+                        help="auto = full CoreML on ANE if present, else ViT-H CoreML, else MPS; "
+                             "coreml-full = whole model on ANE (numpy, no torch); "
+                             "coreml = ViT-H on ANE + torch tail; torch = all torch on MPS")
+    parser.add_argument("--coreml-model", default="_DATA/coreml/vit_h_hamer.mlpackage",
+                        help="Path to the CoreML ViT-H backbone (for --backbone coreml)")
+    parser.add_argument("--full-model", default=FULL_COREML_PATH,
+                        help="Path to the full CoreML HaMeR model (for --backbone coreml-full)")
     parser.add_argument("--no-flip", action="store_true", help="Do not mirror the webcam frame")
     parser.add_argument("--swap-hands", action="store_true",
                         help="Swap left/right handedness (try if hands look wrong)")
@@ -370,35 +512,96 @@ def main():
                         help="Save the last rendered frame to this path")
     args = parser.parse_args()
 
-    device = get_device(args.device)
-    print(f"[hamer-rt] device = {device}")
+    backbone_kind = args.backbone
+    if backbone_kind == "auto":
+        if os.path.exists(FACES_PATH) and (os.path.exists(FULL_LOWRES_PATH)
+                                           or os.path.exists(args.full_model)):
+            backbone_kind = "coreml-full"
+            # Prefer the faster low-res model when available.
+            if os.path.exists(FULL_LOWRES_PATH):
+                args.full_model = FULL_LOWRES_PATH
+        elif os.path.exists(args.coreml_model):
+            backbone_kind = "coreml"
+        else:
+            backbone_kind = "torch"
 
-    # Only fetch the (large) demo data bundle if the checkpoint isn't present yet.
-    if not os.path.exists(args.checkpoint):
-        download_models(CACHE_DIR_HAMER)
-    if not os.path.exists(args.checkpoint):
-        print(f"[hamer-rt] ERROR: checkpoint not found: {args.checkpoint}")
-        sys.exit(1)
-    mano_pkl = os.path.join(CACHE_DIR_HAMER, "data", "mano", "MANO_RIGHT.pkl")
-    if not os.path.exists(mano_pkl):
-        print(f"[hamer-rt] ERROR: MANO model missing: {mano_pkl}\n"
-              "  Register at https://mano.is.tue.mpg.de, then place MANO_RIGHT.pkl there.")
-        sys.exit(1)
+    # `infer(frame, boxes, is_right) -> result dict` and `faces` are set per pipeline.
+    if backbone_kind == "coreml-full":
+        # Whole model on the Neural Engine, pure numpy/CoreML — no torch model,
+        # no checkpoint, no MANO pkl needed (mesh + faces are baked in).
+        if not (os.path.exists(args.full_model) and os.path.exists(FACES_PATH)):
+            print(f"[hamer-rt] ERROR: full CoreML model not found: {args.full_model}\n"
+                  "  Build it first:  python convert_to_coreml.py --arch full")
+            sys.exit(1)
+        cfg_path = os.path.join(os.path.dirname(os.path.dirname(args.checkpoint)),
+                                "model_config.yaml")
+        if not os.path.exists(cfg_path):
+            print(f"[hamer-rt] ERROR: model_config.yaml not found at {cfg_path}")
+            sys.exit(1)
+        model_cfg = load_cfg(args.checkpoint)
+        engine = FullHamerCoreML(args.full_model, FACES_PATH, model_cfg)
+        faces = engine.faces
+        device = torch.device("cpu")  # only for the label
+        backend_str = "ANE(full)"
+        print(f"[hamer-rt] full HaMeR on Apple Neural Engine (CoreML, numpy): {args.full_model}")
 
-    print("[hamer-rt] loading HaMeR model...")
-    model, model_cfg = load_model(args.checkpoint)
-    model = model.to(device)
-    model.eval()
-    if args.precision == "fp16" and device.type in ("mps", "cuda"):
-        model = halfify_backbone(model)
-        print("[hamer-rt] backbone running in fp16")
+        def infer(frame, boxes, is_right):
+            return engine.run(frame, boxes, is_right, args.rescale_factor)
+    else:
+        # Torch pipeline (optionally with the ViT-H backbone on the ANE).
+        if backbone_kind == "coreml" and args.device == "auto":
+            device = torch.device("cpu")  # run the torch tail on CPU, off the throttled GPU
+        else:
+            device = get_device(args.device)
+        if not os.path.exists(args.checkpoint):
+            download_models(CACHE_DIR_HAMER)
+        if not os.path.exists(args.checkpoint):
+            print(f"[hamer-rt] ERROR: checkpoint not found: {args.checkpoint}")
+            sys.exit(1)
+        mano_pkl = os.path.join(CACHE_DIR_HAMER, "data", "mano", "MANO_RIGHT.pkl")
+        if not os.path.exists(mano_pkl):
+            print(f"[hamer-rt] ERROR: MANO model missing: {mano_pkl}\n"
+                  "  Register at https://mano.is.tue.mpg.de, then place MANO_RIGHT.pkl there.")
+            sys.exit(1)
+        print("[hamer-rt] loading HaMeR model...")
+        model, model_cfg = load_model(args.checkpoint)
+        model.eval()
+        if backbone_kind == "coreml":
+            if not os.path.exists(args.coreml_model):
+                print(f"[hamer-rt] ERROR: CoreML model not found: {args.coreml_model}\n"
+                      "  Build it first:  python convert_to_coreml.py --arch backbone")
+                sys.exit(1)
+            model.backbone = CoreMLBackbone(args.coreml_model, device)
+            model = model.to(device)
+            print(f"[hamer-rt] backbone on Apple Neural Engine (CoreML): {args.coreml_model}")
+        else:
+            model = model.to(device)
+            if args.precision == "fp16" and device.type in ("mps", "cuda"):
+                model = halfify_backbone(model)
+                print("[hamer-rt] backbone running in fp16 (MPS)")
+        faces = model.mano.faces
+        backend_str = "ANE" if backbone_kind == "coreml" else f"{device.type}/{args.precision}"
+
+        def infer(frame, boxes, is_right):
+            return run_hamer(model, model_cfg, frame, boxes, is_right, device, args.rescale_factor)
+
+    print(f"[hamer-rt] pipeline = {backbone_kind}")
 
     use_mesh = args.render in ("mesh", "both")
     use_kp = args.render in ("keypoints", "both")
     renderer = None  # created lazily once we know frame size
 
-    detector = HandDetector(ensure_hand_task(HAND_TASK_PATH), args.max_hands,
-                            args.det_conf, args.track_conf, video=True)
+    detector = None
+    if args.detector == "fasthands":
+        try:
+            detector = FastHandsDetector(args.max_hands, video=True)
+            print("[hamer-rt] hand detector: fasthands (CoreML/ANE)")
+        except Exception as e:
+            print(f"[hamer-rt] fasthands unavailable ({e}); falling back to MediaPipe")
+    if detector is None:
+        detector = HandDetector(ensure_hand_task(HAND_TASK_PATH), args.max_hands,
+                                args.det_conf, args.track_conf, video=True)
+        print("[hamer-rt] hand detector: MediaPipe Tasks")
 
     cap = ThreadedCamera(args.camera_id, args.width, args.height)
     if not cap.isOpened():
@@ -415,6 +618,7 @@ def main():
     last_out = None
     t_start = time.time()
     last_ts = -1
+    last_loop_t = None  # for honest, true-loop-period FPS
 
     print("[hamer-rt] running. Press 'q' or ESC to quit.")
     while True:
@@ -433,15 +637,20 @@ def main():
             ts = max(ts, last_ts + 1)  # strictly increasing for VIDEO mode
             last_ts = ts
             boxes, is_right = detector.detect(rgb, ts, swap_hands=args.swap_hands)
-            last_out = run_hamer(model, model_cfg, frame, boxes, is_right, device,
-                                 args.rescale_factor) if boxes else None
+            last_out = infer(frame, boxes, is_right) if boxes else None
 
         if last_out is not None:
             focal = last_out["focal"]
             cx, cy = W / 2.0, H / 2.0
             if use_mesh:
                 if renderer is None:
-                    renderer = MeshOverlayRenderer(model.mano.faces, focal, W, H)
+                    if args.renderer == "c":
+                        from fast_render import FastRenderer
+                        renderer = FastRenderer(faces, focal, W, H)
+                        print("[hamer-rt] renderer: custom C rasterizer")
+                    else:
+                        renderer = MeshOverlayRenderer(faces, focal, W, H)
+                        print("[hamer-rt] renderer: pyrender (OpenGL)")
                 try:
                     frgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
                     rendered = renderer.render(frgb, last_out["verts"],
@@ -454,11 +663,15 @@ def main():
                 for k3d, ct in zip(last_out["kp3d"], last_out["cam_t"]):
                     draw_skeleton(frame, project_points(k3d, ct, focal, cx, cy))
 
-        dt = time.time() - t0
-        inst_fps = 1.0 / max(dt, 1e-6)
-        fps_ema = inst_fps if fps_ema is None else 0.9 * fps_ema + 0.1 * inst_fps
+        # True loop period (incl. capture + display), so the meter reflects what
+        # you actually see; faster EMA so it tracks reality when a hand appears.
+        now = time.time()
+        period = (now - last_loop_t) if last_loop_t is not None else (now - t0)
+        last_loop_t = now
+        inst_fps = 1.0 / max(period, 1e-6)
+        fps_ema = inst_fps if fps_ema is None else 0.4 * inst_fps + 0.6 * fps_ema
         n_hands = len(last_out["verts"]) if last_out else 0
-        label = f"{fps_ema:4.1f} FPS | hands: {n_hands} | {device.type}/{args.precision}"
+        label = f"{fps_ema:4.1f} FPS | hands: {n_hands} | {backend_str}"
         cv2.putText(frame, label, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
         cv2.putText(frame, label, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
 

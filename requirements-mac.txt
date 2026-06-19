@@ -19,3 +19,5 @@ yacs==0.1.8
 pytorch-lightning==2.6.5
 webdataset
 rich
+coremltools==9.0        # convert/run HaMeR on the Apple Neural Engine
+fasthands               # CoreML/ANE MediaPipe-Hands detector (~1ms/frame)
