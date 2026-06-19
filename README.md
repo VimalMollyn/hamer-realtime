@@ -59,16 +59,21 @@ Per-stage cost: fasthands detect ~1 ms · ANE HaMeR ~22 ms · C render ~2 ms.
 
 `convert_to_coreml.py` converts HaMeR to CoreML (`--arch`):
 `full-lowres` (default, whole model at 192×144), `full` (whole model at 256),
-`backbone` (just ViT-H), `ane` (Apple's ANE-transformer layout). The compute
-plan confirms ~94–100% of ops on the `MLNeuralEngineComputeDevice`, and outputs
-match PyTorch to cosine ≥0.999 (low-res 192×144 vs full-res: cosine 0.9993, max
-vertex deviation ~3 mm). `benchmark_coreml.py` reports latency + per-op device.
+`backbone` (just ViT-H), `ane` (Apple's ANE-transformer layout). Add
+`--palettize 6` for 6-bit weight palettization (default model is palettized).
+The compute plan confirms ~94–100% of ops on the `MLNeuralEngineComputeDevice`,
+and outputs match PyTorch to cosine ≥0.999 (low-res 192×144 vs full-res: cosine
+0.9993, ~3 mm; +6-bit palette: cosine 0.9996). `benchmark_coreml.py` reports
+latency + per-op device.
 
-Things tried that *didn't* help here: Apple's manual ANE-transformer layout
-(`ane_vit.py`) — coremltools 9 already maps the stock transformer fully onto the
-ANE; int8 weight quantization — only ~15% faster (ViT-H is fp16-native/compute
-bound on the ANE); and Apple's `coreai-torch` (`convert_coreai_torch.py`) —
-converts with cosine 1.0 but its beta runtime is ~300× slower than coremltools.
+What helped, in order: low-res input (2.4×), then **6-bit palettization**
+(~1.6× isolated, cosine 0.9996; mostly thermal-masked end-to-end but halves the
+model and runs cooler). What *didn't*: 4-bit palette (cosine 0.95, too lossy);
+int8 quant (~15%); batch-2 (slower than two batch-1 calls — the ANE favors
+batch-1); Apple's manual ANE-transformer layout `ane_vit.py` (coremltools 9
+already maps the stock transformer fully onto the ANE); and `coreai-torch`
+(`convert_coreai_torch.py`) — converts with cosine 1.0 but its beta runtime is
+~300× slower than coremltools.
 
 ## News
 

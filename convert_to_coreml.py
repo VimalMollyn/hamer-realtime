@@ -96,6 +96,8 @@ def main():
                     choices=["backbone", "ane", "full", "full-lowres"])
     ap.add_argument("--res", default="192x144", help="low-res backbone input HxW")
     ap.add_argument("--quantize", action="store_true", help="int8 weight quantization (half size)")
+    ap.add_argument("--palettize", type=int, default=0,
+                    help="N-bit weight palettization (e.g. 6 -> ~1.6x faster, cosine ~0.9996; 0=off)")
     args = ap.parse_args()
 
     defaults = {"backbone": "_DATA/coreml/vit_h_hamer.mlpackage",
@@ -164,6 +166,12 @@ def main():
         cfg = cto.OptimizationConfig(
             global_config=cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8"))
         mlmodel = cto.linear_quantize_weights(mlmodel, config=cfg)
+    if args.palettize:
+        import coremltools.optimize.coreml as cto
+        print(f"[convert] {args.palettize}-bit weight palettization...")
+        cfg = cto.OptimizationConfig(
+            global_config=cto.OpPalettizerConfig(mode="kmeans", nbits=args.palettize))
+        mlmodel = cto.palettize_weights(mlmodel, config=cfg)
 
     mlmodel.save(args.out)
     print(f"[convert] saved -> {args.out}")

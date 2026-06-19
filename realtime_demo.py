@@ -39,6 +39,8 @@ LIGHT_BLUE = (0.65098039, 0.74117647, 0.85882353)
 
 FULL_COREML_PATH = os.path.join(CACHE_DIR_HAMER, "coreml", "hamer_full.mlpackage")
 FULL_LOWRES_PATH = os.path.join(CACHE_DIR_HAMER, "coreml", "hamer_full_lowres.mlpackage")
+# 6-bit palettized low-res model: half the size, more thermally robust, ~0.9996 cosine.
+FULL_LOWRES_P6_PATH = os.path.join(CACHE_DIR_HAMER, "coreml", "hamer_full_lowres_p6.mlpackage")
 FACES_PATH = os.path.join(CACHE_DIR_HAMER, "coreml", "mano_faces.npy")
 HAND_TASK_PATH = os.path.join(CACHE_DIR_HAMER, "hand_landmarker.task")
 HAND_TASK_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
@@ -514,12 +516,11 @@ def main():
 
     backbone_kind = args.backbone
     if backbone_kind == "auto":
-        if os.path.exists(FACES_PATH) and (os.path.exists(FULL_LOWRES_PATH)
-                                           or os.path.exists(args.full_model)):
+        _candidates = [FULL_LOWRES_P6_PATH, FULL_LOWRES_PATH, args.full_model]
+        _best = next((p for p in _candidates if os.path.exists(p)), None)
+        if os.path.exists(FACES_PATH) and _best is not None:
             backbone_kind = "coreml-full"
-            # Prefer the faster low-res model when available.
-            if os.path.exists(FULL_LOWRES_PATH):
-                args.full_model = FULL_LOWRES_PATH
+            args.full_model = _best  # prefer palettized low-res > low-res > full
         elif os.path.exists(args.coreml_model):
             backbone_kind = "coreml"
         else:
