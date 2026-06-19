@@ -40,6 +40,7 @@ _LIB.rasterize_mesh.argtypes = [
     ctypes.POINTER(ctypes.c_ubyte),
     ctypes.c_float, ctypes.c_float, ctypes.c_float,
     ctypes.c_float, ctypes.c_float,
+    ctypes.c_int,
 ]
 _LIB.rasterize_mesh.restype = None
 
@@ -51,7 +52,7 @@ class FastRenderer:
     render() takes/returns an RGB float image like MeshOverlayRenderer."""
 
     def __init__(self, faces, focal_length, width, height,
-                 color=LIGHT_BLUE, ambient=0.35, alpha=1.0):
+                 color=LIGHT_BLUE, ambient=0.35, alpha=1.0, ss=2):
         faces = np.asarray(faces, dtype=np.int32)
         self.faces = np.ascontiguousarray(np.concatenate([faces, _FACES_NEW], axis=0), dtype=np.int32)
         self.faces_left = np.ascontiguousarray(self.faces[:, [0, 2, 1]], dtype=np.int32)
@@ -61,6 +62,7 @@ class FastRenderer:
         self.color = color
         self.ambient = float(ambient)
         self.alpha = float(alpha)
+        self.ss = int(ss)  # supersample factor for anti-aliasing
 
     def render(self, frame_rgb_float, all_verts, all_cam_t, all_right):
         # Composite directly on a uint8 copy of the frame (C writes RGB uint8).
@@ -79,7 +81,7 @@ class FastRenderer:
             self.W, self.H,
             img.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
             self.color[0], self.color[1], self.color[2],
-            self.ambient, self.alpha)
+            self.ambient, self.alpha, self.ss)
         return img.astype(np.float32) / 255.0
 
     def delete(self):

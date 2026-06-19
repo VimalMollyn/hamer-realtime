@@ -491,7 +491,9 @@ def main():
     parser.add_argument("--max-hands", type=int, default=2)
     parser.add_argument("--render", default="mesh", choices=["mesh", "keypoints", "both", "none"])
     parser.add_argument("--renderer", default="c", choices=["c", "pyrender"],
-                        help="c = custom C rasterizer (~2ms, CPU); pyrender = OpenGL (GPU)")
+                        help="c = custom C rasterizer (CPU); pyrender = OpenGL (GPU)")
+    parser.add_argument("--aa", type=int, default=2,
+                        help="C renderer anti-aliasing supersample factor (1=off, 2=smooth, 3=smoother)")
     parser.add_argument("--rescale-factor", type=float, default=2.0)
     parser.add_argument("--det-conf", type=float, default=0.5)
     parser.add_argument("--track-conf", type=float, default=0.5)
@@ -646,8 +648,8 @@ def main():
             if renderer_box[0] is None:
                 if args.renderer == "c":
                     from fast_render import FastRenderer
-                    renderer_box[0] = FastRenderer(faces, focal, W, H)
-                    print("[hamer-rt] renderer: custom C rasterizer")
+                    renderer_box[0] = FastRenderer(faces, focal, W, H, ss=args.aa)
+                    print(f"[hamer-rt] renderer: custom C rasterizer (aa={args.aa})")
                 else:
                     renderer_box[0] = MeshOverlayRenderer(faces, focal, W, H)
                     print("[hamer-rt] renderer: pyrender (OpenGL)")
