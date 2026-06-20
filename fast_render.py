@@ -45,6 +45,8 @@ _LIB.rasterize_mesh.argtypes = [
 _LIB.rasterize_mesh.restype = None
 
 LIGHT_BLUE = (0.65098039, 0.74117647, 0.85882353)
+# Soft pale sky-blue (matches the SMPL/MANO viewer look), used by default.
+SOFT_BLUE = (0.72, 0.82, 0.92)
 
 
 class FastRenderer:
@@ -52,7 +54,7 @@ class FastRenderer:
     render() takes/returns an RGB float image like MeshOverlayRenderer."""
 
     def __init__(self, faces, focal_length, width, height,
-                 color=LIGHT_BLUE, ambient=0.35, alpha=1.0, ss=2):
+                 color=SOFT_BLUE, ambient=0.5, alpha=1.0, ss=2):
         faces = np.asarray(faces, dtype=np.int32)
         self.faces = np.ascontiguousarray(np.concatenate([faces, _FACES_NEW], axis=0), dtype=np.int32)
         self.faces_left = np.ascontiguousarray(self.faces[:, [0, 2, 1]], dtype=np.int32)

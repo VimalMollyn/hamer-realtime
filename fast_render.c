@@ -71,11 +71,11 @@ void rasterize_mesh(
         float area = (x1-x0)*(y2-y0) - (x2-x0)*(y1-y0);
         if (fabsf(area) < 1e-6f) continue;
         float inv = 1.0f / area;
-        // soft two-sided headlight: silhouette (|nz|~0) keeps a bright floor so
-        // it doesn't leave a dark faceted rim. shade in [0.55, 1].
-        float s0 = ambient + diff*(0.30f + 0.70f*fabsf(nz[a]));
-        float s1 = ambient + diff*(0.30f + 0.70f*fabsf(nz[b]));
-        float s2 = ambient + diff*(0.30f + 0.70f*fabsf(nz[c]));
+        // soft two-sided "half-lambert" headlight: gentle matte gradient, no
+        // dark silhouette rim. shade in [ambient + diff*0.5, 1] -> high floor.
+        float s0 = ambient + diff*(0.5f + 0.5f*fabsf(nz[a]));
+        float s1 = ambient + diff*(0.5f + 0.5f*fabsf(nz[b]));
+        float s2 = ambient + diff*(0.5f + 0.5f*fabsf(nz[c]));
         for (int yy = miny; yy <= maxy; yy++) {
             for (int xx = minx; xx <= maxx; xx++) {
                 float pxc = xx + 0.5f, pyc = yy + 0.5f;

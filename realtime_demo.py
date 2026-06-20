@@ -494,6 +494,10 @@ def main():
                         help="c = custom C rasterizer (CPU); pyrender = OpenGL (GPU)")
     parser.add_argument("--aa", type=int, default=2,
                         help="C renderer anti-aliasing supersample factor (1=off, 2=smooth, 3=smoother)")
+    parser.add_argument("--mesh-color", default="184,209,235",
+                        help="mesh color as R,G,B (0-255); default soft sky-blue")
+    parser.add_argument("--ambient", type=float, default=0.5,
+                        help="C renderer ambient/softness floor (higher = softer/flatter, 0..1)")
     parser.add_argument("--rescale-factor", type=float, default=2.0)
     parser.add_argument("--det-conf", type=float, default=0.5)
     parser.add_argument("--track-conf", type=float, default=0.5)
@@ -651,7 +655,9 @@ def main():
             if renderer_box[0] is None:
                 if args.renderer == "c":
                     from fast_render import FastRenderer
-                    renderer_box[0] = FastRenderer(faces, focal, W, H, ss=args.aa)
+                    mesh_color = tuple(int(v) / 255.0 for v in args.mesh_color.split(","))
+                    renderer_box[0] = FastRenderer(faces, focal, W, H, ss=args.aa,
+                                                   color=mesh_color, ambient=args.ambient)
                     print(f"[hamer-rt] renderer: custom C rasterizer (aa={args.aa})")
                 else:
                     renderer_box[0] = MeshOverlayRenderer(faces, focal, W, H)
