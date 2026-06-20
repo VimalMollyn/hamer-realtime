@@ -494,8 +494,8 @@ def main():
                         help="c = custom C rasterizer (CPU); pyrender = OpenGL (GPU)")
     parser.add_argument("--aa", type=int, default=2,
                         help="C renderer anti-aliasing supersample factor (1=off, 2=smooth, 3=smoother)")
-    parser.add_argument("--mesh-color", default="184,209,235",
-                        help="mesh color as R,G,B (0-255); default soft sky-blue")
+    parser.add_argument("--mesh-color", default="101,168,197",
+                        help="mesh color as R,G,B (0-255); default azure/steel-blue")
     parser.add_argument("--ambient", type=float, default=0.5,
                         help="C renderer ambient/softness floor (higher = softer/flatter, 0..1)")
     parser.add_argument("--rescale-factor", type=float, default=2.0)

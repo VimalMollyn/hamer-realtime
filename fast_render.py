@@ -45,8 +45,8 @@ _LIB.rasterize_mesh.argtypes = [
 _LIB.rasterize_mesh.restype = None
 
 LIGHT_BLUE = (0.65098039, 0.74117647, 0.85882353)
-# Soft pale sky-blue (matches the SMPL/MANO viewer look), used by default.
-SOFT_BLUE = (0.72, 0.82, 0.92)
+# Azure / steel-blue (matches the SMPL/MANO viewer look), used by default.
+SOFT_BLUE = (0.40, 0.66, 0.77)
 
 
 class FastRenderer:
